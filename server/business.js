@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, writeFileSync,readFileSync,renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { transaction, SAFE_MONEY } from './db.js';
+import {backupManager} from './backup-manager.js';
+import {registerBusinessTools} from './business-tools.js';
 
 const stepKeys = ['collect', 'sort', 'book', 'review', 'tax'];
 const stepLabels = ['资料收集', '票据整理', '账务处理', '账目审核', '纳税申报'];
@@ -66,6 +68,9 @@ function validateLinks(db, table, row, entityId) {
     if (BigInt(paid) + BigInt(row.amount_cents) > BigInt(r.amount_cents)) bad('收款金额超过该笔应收的未收余额');
   }
   if (table === 'receivables' && entityId) {
+    const original = entity(db, table, entityId);
+    if(original.schedule_key && original.contract_id!==row.contract_id)bad('分期应收不能更换合同，请在原合同下核对应收计划');
+    if (original.contract_id !== row.contract_id && db.prepare('SELECT 1 FROM payments WHERE receivable_id=? LIMIT 1').get(entityId)) bad('已有收款的应收不能更换合同；请保留原收款归属，另建应收或办理更正');
     if (sum(db.prepare('SELECT amount_cents FROM payments WHERE receivable_id=?').all(entityId)) > row.amount_cents) bad('应收金额不能少于已经登记的收款');
   }
   if (table === 'contracts' && entityId) {
@@ -78,11 +83,14 @@ function decorateTask(row) { const parsed = { ...row, steps: JSON.parse(row.step
 export function businessState(db) {
   const customers = rawRows(db, 'customers'), contracts = rawRows(db, 'contracts'), tasks = rawRows(db, 'tasks').map(decorateTask);
   const attachments = db.prepare('SELECT id,bill_id,name,mime,size,created_at FROM attachments ORDER BY id').all();
-  const bills = rawRows(db, 'bills').map(b => ({ ...b, attachments: attachments.filter(a => a.bill_id === b.id) }));
+  const byBill=new Map();for(const a of attachments){if(!byBill.has(a.bill_id))byBill.set(a.bill_id,[]);byBill.get(a.bill_id).push(a);}
+  const bills = rawRows(db, 'bills').map(b => ({ ...b, attachments: byBill.get(b.id)||[] }));
   const payments = rawRows(db, 'payments');
+  const paid=new Map();for(const p of payments)paid.set(p.receivable_id,(paid.get(p.receivable_id)||0n)+BigInt(p.amount_cents));
+  const byContract=new Map(contracts.map(c=>[c.id,c]));
   const receivables = rawRows(db, 'receivables').map(r => {
-    const received_cents = sum(payments.filter(p => p.receivable_id === r.id));
-    return { ...r, customer_id: contracts.find(c => c.id === r.contract_id)?.customer_id, received_cents, balance_cents: r.amount_cents - received_cents, status: received_cents === 0 ? '未收款' : received_cents === r.amount_cents ? '已收清' : '部分收款' };
+    const received_cents = Number(paid.get(r.id)||0n);
+    return { ...r, customer_id: byContract.get(r.contract_id)?.customer_id, received_cents, balance_cents: r.amount_cents - received_cents, status: received_cents === 0 ? '未收款' : received_cents === r.amount_cents ? '已收清' : '部分收款' };
   });
   const day = today(), monthly = [];
   const current = new Date(day + 'T00:00:00Z');
@@ -137,6 +145,7 @@ function validateBusinessBackup(db) {
   for (const table of Object.keys(definitions)) for (const row of rawRows(db, table)) {
     const b = { ...row }; if (table === 'tasks') { try { b.steps = JSON.parse(row.steps); } catch { bad('备份任务步骤损坏'); } }
     const validated = definitions[table](b);
+    if(table==='receivables'&&row.schedule_key!==null&&row.schedule_key!==undefined&&!(new RegExp('^'+row.contract_id+':[1-9][0-9]{0,2}$')).test(row.schedule_key))bad('备份分期应收标识不正确');
     for (const [key, value] of Object.entries(validated)) if (key !== 'steps' && row[key] !== value) bad(`备份中的 ${table} 数据格式不正确`);
     validateLinks(db, table, validated, row.id);
   }
@@ -166,6 +175,7 @@ function stageBackup(db, bytes, validateAccountingBackup) {
       if (!Array.isArray(rows) || (rowCount += rows.length) > 250000) bad('备份记录数量过多或格式错误');
       const statement = staging.prepare(`INSERT INTO "${name}" (${columns.map(c => `"${c.name}"`).join(',')}) VALUES (${columns.map(() => '?').join(',')})`);
       decoded[name] = rows.map(row => {
+        if(name==='receivables'&&row&&typeof row==='object'&&!Array.isArray(row)&&!Object.hasOwn(row,'schedule_key'))row={...row,schedule_key:null};
         if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).length !== columns.length || columns.some(c => !Object.hasOwn(row, c.name))) bad(`备份表 ${name} 的字段不完整`);
         const values = columns.map(c => {
           const value = row[c.name];
@@ -197,9 +207,41 @@ function yuan(cents) { const n = BigInt(cents); return `${n / 100n}.${String(n %
 
 export function registerBusiness(app, db, { dataDir, dbPath, accountingState, seedAccounting, validateAccountingBackup }) {
   const success = (res, data, message = '操作成功') => res.json({ code: 0, data, message });
+  registerBusinessTools(app,db,{bad,month,date,steps,assertMoneyTotals,log});
+  const encodeBackup=()=>{validateAccountingBackup(db);return backupBuffer(db);};
+  const restoreBytes=bytes=>{
+    const validated=stageBackup(db,bytes,validateAccountingBackup);
+    const backupDir=join(dataDir,'backups');mkdirSync(backupDir,{recursive:true});
+    const backupName=`before-restore-${new Date().toISOString().replace(/[:.]/g,'-')}-${Math.random().toString(36).slice(2,8)}.json.gz`;
+    writeFileSync(join(backupDir,backupName),backupBuffer(db),{flag:'wx'});
+    transaction(db,()=>{
+      db.exec('PRAGMA defer_foreign_keys=ON');
+      for(const table of validated.schemas)db.exec(`DELETE FROM "${table.name}"`);
+      for(const {name} of validated.schemas){
+        const columns=db.prepare(`PRAGMA table_info("${name}")`).all();
+        const stmt=db.prepare(`INSERT INTO "${name}" (${columns.map(c=>`"${c.name}"`).join(',')}) VALUES (${columns.map(()=>'?').join(',')})`);
+        for(const row of validated.decoded[name])stmt.run(...row);
+      }
+      if(db.prepare('PRAGMA foreign_key_check').all().length)bad('恢复后的关联校验失败');
+      log(db,'恢复备份','system',null,`恢复前副本：${backupName}`);
+    });return {backup_name:backupName};
+  };
+  const backups=backupManager({db,dataDir,encode:encodeBackup,restore:restoreBytes,bad});
+  const preferencePath=join(dataDir,'preferences.json');
+  const readContext=()=>{try{const p=JSON.parse(readFileSync(preferencePath,'utf8'));if(Number.isSafeInteger(p.account_id)&&db.prepare('SELECT 1 FROM accounts WHERE id=?').get(p.account_id)&&/^\d{4}-(0[1-9]|1[0-2])$/.test(p.month))return p;}catch{/* Personal preferences may be absent. */}return null;};
+  app.put('/api/preferences',(req,res)=>{
+    const account_id=id(req.body?.account_id,'账套编号'),selectedMonth=month(req.body?.month);
+    entity(db,'accounts',account_id);const context={account_id,month:selectedMonth};
+    writeFileSync(preferencePath+'.tmp',JSON.stringify(context));renameSync(preferencePath+'.tmp',preferencePath);success(res,context);
+  });
+  app.get('/api/backups',(req,res)=>success(res,{items:backups.list(),settings:backups.status()}));
+  app.post('/api/backups',(req,res)=>success(res,backups.create()));
+  app.get('/api/backups/:name',(req,res)=>{const bytes=backups.read(req.params.name);res.set({'Content-Type':'application/gzip','Content-Disposition':`attachment; filename="${req.params.name}"`});res.send(bytes);});
+  app.post('/api/backups/:name/restore',(req,res)=>success(res,backups.restore(req.params.name),'恢复成功，已保留恢复前副本'));
+  app.put('/api/backup-settings',(req,res)=>success(res,backups.configure(req.body)));
   app.get('/api/state', (req, res) => {
     let backupCount = 0; try { backupCount = readdirSync(join(dataDir, 'backups')).filter(x => x.endsWith('.json.gz')).length; } catch { /* First run has no backups. */ }
-    success(res, { ...businessState(db), accounting: accountingState(db), system: { data_dir: dataDir, db_path: dbPath, mode: '本机单人模式', backup_count: backupCount } });
+    success(res, { ...businessState(db), accounting: accountingState(db), system: { data_dir: dataDir, db_path: dbPath, mode: '本机单人模式', backup_count: backupCount, backup_status:backups.status(),accounting_context:readContext() } });
   });
   for (const [table, validate] of Object.entries(definitions)) {
     const save = (req, res) => {
@@ -235,26 +277,8 @@ export function registerBusiness(app, db, { dataDir, dbPath, accountingState, se
     res.set({ 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="attachment-${attachment.id}"; filename*=UTF-8''${encodeURIComponent(attachment.name)}`, 'Content-Length': String(attachment.size) }); res.send(Buffer.from(attachment.content));
   });
   app.delete('/api/attachments/:id', (req, res) => { const attachmentId = id(Number(req.params.id)); transaction(db, () => { entity(db, 'attachments', attachmentId); db.prepare('DELETE FROM attachments WHERE id=?').run(attachmentId); log(db, '删除附件', 'attachments', attachmentId); }); success(res, null); });
-  app.get('/api/backup', (req, res) => { const archive = backupBuffer(db); res.set({ 'Content-Type': 'application/gzip', 'Content-Disposition': `attachment; filename="finance-bookkeeping-system-${today()}.json.gz"` }); res.send(archive); });
-  app.post('/api/restore', (req, res) => {
-    const bytes = decodeBase64(req.body?.content, BACKUP_LIMITS.archive);
-    const validated = stageBackup(db, bytes, validateAccountingBackup);
-    const backupDir = join(dataDir, 'backups'); mkdirSync(backupDir, { recursive: true });
-    const backupName = `before-restore-${new Date().toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}.json.gz`;
-    writeFileSync(join(backupDir, backupName), backupBuffer(db), { flag: 'wx' });
-    transaction(db, () => {
-      db.exec('PRAGMA defer_foreign_keys=ON');
-      for (const table of validated.schemas) db.exec(`DELETE FROM "${table.name}"`);
-      for (const { name } of validated.schemas) {
-        const columns = db.prepare(`PRAGMA table_info("${name}")`).all();
-        const stmt = db.prepare(`INSERT INTO "${name}" (${columns.map(c => `"${c.name}"`).join(',')}) VALUES (${columns.map(() => '?').join(',')})`);
-        for (const row of validated.decoded[name]) stmt.run(...row);
-      }
-      if (db.prepare('PRAGMA foreign_key_check').all().length) bad('恢复后的关联校验失败');
-      log(db, '恢复备份', 'system', null, `恢复前副本：${backupName}`);
-    });
-    success(res, { backup_name: backupName }, '恢复成功，已保留恢复前副本');
-  });
+  app.get('/api/backup', (req, res) => { const archive = encodeBackup(); res.set({ 'Content-Type': 'application/gzip', 'Content-Disposition': `attachment; filename="finance-bookkeeping-system-${today()}.json.gz"` }); res.send(archive); });
+  app.post('/api/restore', (req,res)=>success(res,restoreBytes(decodeBase64(req.body?.content,BACKUP_LIMITS.archive)),'恢复成功，已保留恢复前副本'));
   app.get('/api/export/:kind', (req, res) => {
     const fields = exportFields[req.params.kind]; if (!fields) bad('不支持的导出类型', 404);
     const rows = businessState(db)[req.params.kind];
@@ -266,6 +290,7 @@ export function registerBusiness(app, db, { dataDir, dbPath, accountingState, se
     if (dataTables.some(t => db.prepare(`SELECT 1 FROM "${t.name}" LIMIT 1`).get())) bad('仅空数据库可添加示例，现有数据不会被覆盖');
     transaction(db, () => { seedBusiness(db); seedAccounting(db); log(db, '添加虚构示例', 'system'); }); success(res, null, '已添加虚构示例数据');
   });
+  return backups;
 }
 
 export function seedBusiness(db) {

@@ -22,3 +22,7 @@ html,body,#app{height:100%;overflow:hidden}
 .sidebar{position:fixed;bottom:0;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .main-content{position:fixed;top:68px;right:0;bottom:0;left:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
 @media(max-width:760px){.main-content{top:60px}}
+
+.pagination{padding:16px 4px;justify-content:flex-end}.backup-history{margin-bottom:24px}.backup-history>.actions{flex-wrap:wrap;margin:18px 0}.backup-history>.table-wrap{margin-top:18px}
+
+.standard-income{margin-top:24px}.standard-balance{min-width:470px}.subject-search{margin:14px 0}.standard-income .table-meta,.settings-card>.table-meta{padding:0 0 18px;gap:12px;flex-wrap:wrap}

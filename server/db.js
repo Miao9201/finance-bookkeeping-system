@@ -68,4 +68,6 @@ export function initBusiness(db) {
     CREATE INDEX IF NOT EXISTS idx_receivable_contract ON receivables(contract_id);
     CREATE INDEX IF NOT EXISTS idx_payment_receivable ON payments(receivable_id);
   `);
+  if(!db.prepare('PRAGMA table_info(receivables)').all().some(c=>c.name==='schedule_key'))db.exec('ALTER TABLE receivables ADD COLUMN schedule_key TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_receivable_schedule ON receivables(schedule_key) WHERE schedule_key IS NOT NULL');
 }

@@ -1,11 +1,11 @@
 <script setup>
 import { computed, ref } from 'vue';
 import { yuan } from './api.js';
+import {useLocalDate} from './useLocalDate.js';
 const props = defineProps({ state: {type:Object,required:true} });
 const emit = defineEmits(['navigate','demo']);
-const now = new Date();
-const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
-const month = ref(today.slice(0,7));
+const today=useLocalDate();
+const month = ref(today.value.slice(0,7));
 const money = value => yuan(value);
 const compactMoney = value => Math.abs(value) >= 1000000 ? `${(value/1000000).toFixed(1)}万` : money(value);
 const customers = computed(() => props.state.customers || []);
@@ -22,16 +22,15 @@ const periodReceivables = computed(() => (props.state.receivables || []).filter(
 const receivableTotal = computed(() => periodReceivables.value.reduce((sum,r) => sum+Number(r.amount_cents || 0),0));
 const receivedTotal = computed(() => (props.state.payments || []).filter(p => paymentMonth(p) === month.value).reduce((sum,p) => sum+Number(p.amount_cents || 0),0));
 const outstanding = computed(() => (props.state.receivables || []).reduce((sum,r) => sum+Number(r.balance_cents ?? ((r.amount_cents||0)-(r.received_cents||0))),0));
-const overdue = computed(() => (props.state.receivables || []).filter(r => r.due_date && r.due_date < today && Number(r.balance_cents ?? ((r.amount_cents||0)-(r.received_cents||0)))>0));
+const overdue = computed(() => (props.state.receivables || []).filter(r => r.due_date && r.due_date < today.value && Number(r.balance_cents ?? ((r.amount_cents||0)-(r.received_cents||0)))>0));
 const overdueTotal = computed(() => overdue.value.reduce((sum,r) => sum+Number(r.balance_cents ?? ((r.amount_cents||0)-(r.received_cents||0))),0));
-const lateTasks = computed(() => pendingTasks.value.filter(t => t.due_date && t.due_date < today));
+const lateTasks = computed(() => pendingTasks.value.filter(t => t.due_date && t.due_date < today.value));
 const activeCustomers = computed(() => customers.value.filter(c => c.status === '服务中').length);
 const contracts = computed(() => props.state.contracts || []);
 const activeContracts = computed(() => contracts.value.filter(c => c.status === '执行中'));
-const expirationLimit = new Date(now.getFullYear(),now.getMonth(),now.getDate()+30);
-const expirationDate = `${expirationLimit.getFullYear()}-${String(expirationLimit.getMonth()+1).padStart(2,'0')}-${String(expirationLimit.getDate()).padStart(2,'0')}`;
-const expiringContracts = computed(() => activeContracts.value.filter(c => c.end_date >= today && c.end_date <= expirationDate));
-const expiredContracts = computed(() => contracts.value.filter(c => c.status === '已到期' || (c.status === '执行中' && c.end_date < today)));
+const expirationDate=computed(()=>{const d=new Date(today.value+'T12:00:00');d.setDate(d.getDate()+30);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;});
+const expiringContracts = computed(() => activeContracts.value.filter(c => c.end_date >= today.value && c.end_date <= expirationDate.value));
+const expiredContracts = computed(() => contracts.value.filter(c => c.status === '已到期' || (c.status === '执行中' && c.end_date < today.value)));
 const completionPercent = computed(() => periodTasks.value.length ? Math.round((periodTasks.value.length-pendingTasks.value.length)/periodTasks.value.length*100) : 0);
 const progress = computed(() => steps.map(s => ({...s,done:periodTasks.value.filter(t => taskStatus(t,s.key)==='已完成').length, total:periodTasks.value.length})));
 const recentTasks = computed(() => [...pendingTasks.value].sort((a,b)=>(a.due_date||'9999').localeCompare(b.due_date||'9999')).slice(0,5));

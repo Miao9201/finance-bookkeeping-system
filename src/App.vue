@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue';
 import Dashboard from './Dashboard.vue';
+import {useLocalDate} from './useLocalDate.js';
 import appIcon from './assets/app-icon.png';
 import BusinessViews from './BusinessViews.vue';
 import AccountingViews from './AccountingViews.vue';
@@ -36,6 +37,9 @@ const saved = localStorage.getItem('yundaizhang-page');
 const page = ref(allowed.includes(saved) ? saved : 'dashboard');
 const filter = ref({});
 const state = ref(null);
+const accountingContext=ref(null);
+let preferenceSave=Promise.resolve();
+function saveContext(context){accountingContext.value=context;preferenceSave=preferenceSave.catch(()=>{}).then(async()=>{const response=await fetch('/api/preferences',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(context)});if(!response.ok)throw new Error('账套偏好保存失败，请检查数据目录写入权限');}).catch(e=>notify(e.message));}
 const loading = ref(true);
 const error = ref('');
 const toast = ref('');
@@ -46,7 +50,8 @@ const mainContent = ref(null);
 let toastTimer;
 const currentTitle = computed(() => groups.flatMap(g => g.items).find(i => i[0] === page.value)?.[1] || '工作台');
 const accountingPage = computed(() => ['accounts','vouchers','ledgers','financial','closing'].includes(page.value));
-const dateLabel = new Intl.DateTimeFormat('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'}).format(new Date());
+const localDate=useLocalDate(()=>reload());
+const dateLabel=computed(()=>new Intl.DateTimeFormat('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'}).format(new Date(localDate.value+'T12:00:00')));
 function navigate(next, nextFilter = {}) {
   if (!allowed.includes(next)) return;
   page.value = next; filter.value = nextFilter || {}; mobileNav.value = false;
@@ -64,6 +69,7 @@ async function reload(message) {
     const result = await response.json();
     if (!response.ok || result.code !== 0) throw new Error(result.message || '数据加载失败');
     state.value = result.data;
+    if(!accountingContext.value)accountingContext.value=result.data.system?.accounting_context||null;
     notify(message);
   } catch (err) { error.value = err.message || '无法连接本地服务，请检查程序是否正在运行。'; }
   finally { loading.value = false; }
@@ -103,7 +109,7 @@ onMounted(reload);
       <div v-if="loading" class="loading-panel"><span class="spinner"></span><p>正在读取本地账务数据…</p></div>
       <template v-else-if="state">
         <Dashboard v-if="page === 'dashboard'" :state="state" @navigate="navigate" @demo="showDemo = true" />
-        <AccountingViews v-else-if="accountingPage" :page="page" :state="state" :filter="filter" @changed="reload" @navigate="navigate" />
+        <AccountingViews v-else-if="accountingPage" :page="page" :state="state" :filter="filter" :context="accountingContext" @context-change="saveContext" @changed="reload" @navigate="navigate" />
         <BusinessViews v-else :key="page" :page="page" :state="state" :filter="filter" @changed="reload" @navigate="navigate" />
       </template>
       <footer class="main-footer"><span>财务代账系统</span><span>专注每一笔账，照顾每一位客户。</span></footer>

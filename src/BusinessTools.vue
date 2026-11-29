@@ -1,0 +1,33 @@
+<script setup>
+import {ref,computed,watch} from 'vue';
+import {api,today,yuan} from './api.js';
+const props=defineProps({page:String,state:Object});const emit=defineEmits(['changed']);
+const busy=ref(false),error=ref(''),message=ref(''),modal=ref(''),selected=ref([]),taskMonth=ref(today().slice(0,7)),due=ref(today());
+const contractId=ref(''),plan=ref(null),history=ref([]),settings=ref({enabled:true,keep:14});
+const clients=computed(()=>(props.state.customers||[]).filter(c=>c.status==='服务中'));
+async function loadHistory(){try{const r=await api('/backups');history.value=r.items;settings.value=r.settings;}catch(e){error.value=e.message;}}
+watch(()=>[props.page,props.state],()=>{if(props.page==='maintenance')loadHistory();},{immediate:true});
+async function run(fn){busy.value=true;error.value='';message.value='';try{await fn();}catch(e){error.value=e.message;}finally{busy.value=false;}}
+function batch(){selected.value=clients.value.map(c=>c.id);taskMonth.value=today().slice(0,7);due.value=today();modal.value='tasks';error.value='';}
+async function saveTasks(){await run(async()=>{const r=await api('/tasks/batch',{month:taskMonth.value,due_date:due.value,customer_ids:selected.value});modal.value='';message.value=`新增 ${r.created} 项任务，跳过 ${r.skipped} 项已有任务`;emit('changed',message.value);});}
+async function preview(){await run(async()=>{plan.value=await api(`/contracts/${contractId.value}/receivables/plan`);modal.value='schedule';});}
+async function generate(){await run(async()=>{const r=await api(`/contracts/${contractId.value}/receivables/generate`,{});modal.value='';message.value=`新增 ${r.created} 期应收，跳过 ${r.skipped} 期已有应收`;emit('changed',message.value);});}
+async function createBackup(){await run(async()=>{await api('/backups',{});await loadHistory();message.value='完整副本已保存到本机备份目录';emit('changed',message.value);});}
+async function saveSettings(){await run(async()=>{settings.value=await api('/backup-settings',{enabled:settings.value.enabled,keep:Number(settings.value.keep)},'PUT');message.value='自动备份设置已保存';emit('changed',message.value);});}
+async function restoreBackup(row){if(!confirm(`恢复 ${new Date(row.created_at).toLocaleString()} 的备份？当前数据会被替换，系统将先保留恢复前副本。`))return;await run(async()=>{await api(`/backups/${encodeURIComponent(row.name)}/restore`,{});await loadHistory();emit('changed','历史备份已恢复，恢复前数据已另存副本');});}
+</script>
+<template>
+ <div v-if="error" class="notice error" role="alert">{{error}}</div><div v-if="message" class="notice success">{{message}}</div>
+ <div v-if="page==='tasks'" class="card toolbar"><button class="btn btn-secondary" :disabled="busy||!clients.length" @click="batch">批量建立月度任务</button><span class="text-muted">仅服务中客户；自动跳过已有月份任务</span></div>
+ <div v-if="page==='contracts'" class="card toolbar"><label class="inline-label">分期应收 <select v-model="contractId" aria-label="生成应收的合同"><option value="" disabled>请选择执行中合同</option><option v-for="c in state.contracts.filter(x=>x.status==='执行中')" :key="c.id" :value="c.id">{{state.customers.find(x=>x.id===c.customer_id)?.name}} · {{c.title}}</option></select></label><button class="btn btn-secondary" :disabled="busy||!contractId" @click="preview">预览分期应收</button></div>
+ <section v-if="page==='maintenance'" class="card settings-card backup-history">
+  <h2>备份历史与自动备份</h2><p>程序运行时每分钟检查，每个自然日自动创建一份完整副本；仅轮换自动副本，手动备份和恢复前副本会保留。程序关闭时不会执行备份。</p>
+  <div class="actions"><label class="check-label"><input v-model="settings.enabled" type="checkbox">启用每日自动备份</label><label class="inline-label">自动副本保留数量 <input v-model.number="settings.keep" type="number" min="3" max="90" aria-label="自动备份保留数量" style="width:85px"></label><button class="btn btn-secondary" :disabled="busy" @click="saveSettings">保存备份设置</button><button class="btn btn-primary" :disabled="busy" @click="createBackup">立即创建本机备份</button><button class="btn btn-ghost" :disabled="busy" @click="loadHistory">刷新备份列表</button></div>
+  <p v-if="settings.last_backup_at" class="text-muted">最近自动备份：{{new Date(settings.last_backup_at).toLocaleString()}}</p><p v-if="settings.error" class="notice error">自动备份失败：{{settings.error}}</p>
+  <div class="table-wrap"><table class="data-table"><thead><tr><th>创建时间</th><th>类型</th><th>大小</th><th>操作</th></tr></thead><tbody><tr v-for="row in history" :key="row.name"><td>{{new Date(row.created_at).toLocaleString()}}</td><td>{{row.kind}}</td><td>{{(row.size/1024).toFixed(1)}} KB</td><td><div class="actions"><a class="table-link" :href="'/api/backups/'+encodeURIComponent(row.name)">下载副本</a><button class="table-link danger-text" :disabled="busy" @click="restoreBackup(row)">恢复此副本</button></div></td></tr><tr v-if="!history.length"><td colspan="4">暂无本机备份，点击“立即创建本机备份”保存第一份。</td></tr></tbody></table></div>
+ </section>
+ <Teleport to="body"><div v-if="modal" class="modal-mask"><section class="modal modal-wide" role="dialog" aria-modal="true" :aria-label="modal==='tasks'?'批量建立月度任务':'分期应收预览'"><div class="modal-header"><h2>{{modal==='tasks'?'批量建立月度任务':'分期应收预览'}}</h2><button class="btn btn-ghost" :disabled="busy" aria-label="关闭弹窗" @click="modal=''">✕</button></div><div class="modal-body"><div v-if="error" class="notice error">{{error}}</div>
+  <form v-if="modal==='tasks'" id="batch-tasks" class="form-grid" @submit.prevent="saveTasks"><label class="field"><span>会计月份</span><input v-model="taskMonth" type="month" required></label><label class="field"><span>任务截止日</span><input v-model="due" type="date" required></label><div class="full actions"><button type="button" class="btn btn-ghost" @click="selected=clients.map(c=>c.id)">全选客户</button><button type="button" class="btn btn-ghost" @click="selected=[]">清空选择</button><span>已选 {{selected.length}} 家</span></div><label v-for="c in clients" :key="c.id" class="check-label"><input v-model="selected" type="checkbox" :value="c.id">{{c.name}}</label></form>
+  <template v-else-if="plan"><p class="notice">{{plan.note}}已有手工应收时不会重复生成；生成后可在应收管理中逐期调整日期。</p><p>共 {{plan.rows.length}} 期 · 总费用 ¥{{yuan(plan.total_cents)}}</p><div class="table-wrap"><table class="data-table"><thead><tr><th>期次</th><th>到期日</th><th>应收金额</th><th>状态</th></tr></thead><tbody><tr v-for="(r,i) in plan.rows" :key="r.schedule_key"><td>{{i+1}}</td><td>{{r.due_date}}</td><td>¥{{yuan(r.amount_cents)}}</td><td>{{r.exists?'已有，跳过':'待生成'}}</td></tr></tbody></table></div></template>
+ </div><div class="modal-footer"><button class="btn btn-secondary" :disabled="busy" @click="modal=''">取消</button><button v-if="modal==='tasks'" class="btn btn-primary" form="batch-tasks" :disabled="busy||!selected.length">建立所选客户任务</button><button v-else class="btn btn-primary" :disabled="busy" @click="generate">确认生成应收</button></div></section></div></Teleport>
+</template>

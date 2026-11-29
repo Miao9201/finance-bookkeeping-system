@@ -8,6 +8,10 @@
 
 顶栏和左侧导航保持固定，右侧业务内容独立滚动。[查看账套界面](docs/screenshots/accounts.png)。
 
+## v1.1.0 优化
+
+修复跨期备份一致性、账套/月份记忆、收款归属保护和跨日刷新；新增批量月度任务、合同分期应收预览、批量审核、科目搜索、列表分页、每日自动备份与历史恢复。财务报表增加行次和完整 CSV，缺少历史或明细时留空提示。详见 [更新验证](docs/v1.1.0验证记录.md)。
+
 ## 已有功能
 
 | 业务 | 可用操作 |
@@ -26,7 +30,7 @@
 
 ## Windows 双击使用
 
-1. 在 [Releases](../../releases/latest) 下载 `Finance-Bookkeeping-System-v1.0.5-Windows-x64.zip`，解压到长期保留的文件夹。
+1. 在 [Releases](../../releases/latest) 下载 `Finance-Bookkeeping-System-v1.1.0-Windows-x64.zip`，解压到长期保留的文件夹。
 2. 双击 `财务代账系统.exe`。EXE 已包含 Node.js 和业务代码，无须安装 npm 或启动终端。
 3. 如需桌面入口，右键 `创建桌面快捷方式.ps1`，选择“使用 PowerShell 运行”。快捷方式指向解压目录，请勿随后移动或删除该目录。
 
@@ -78,6 +82,7 @@ npm run test:restart
 npm run test:ui
 npm run test:ui:extra
 npm run test:layout
+npm run test:optimization
 # 构建 EXE 后，在交互式 Windows 桌面执行：
 npm run test:desktop
 npm run test:native

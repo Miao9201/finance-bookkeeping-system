@@ -28,7 +28,7 @@ export function createApp({ dataDir = process.env.YUNDAIZHANG_DATA_DIR || join(p
     next();
   });
   app.use(express.json({ limit: '132mb', strict: true }));
-  registerBusiness(app, db, { dataDir: actualDataDir, dbPath, accountingState: accounting.accountingState, seedAccounting: accounting.seedAccounting, validateAccountingBackup: accounting.validateAccountingBackup });
+  const backups=registerBusiness(app, db, { dataDir: actualDataDir, dbPath, accountingState: accounting.accountingState, seedAccounting: accounting.seedAccounting, validateAccountingBackup: accounting.validateAccountingBackup });
   accounting.registerAccounting(app, db);
   app.use('/api', (req, res) => res.status(404).json({ code: 404, data: null, message: '接口不存在' }));
   const distDir = join(projectDir, 'dist');
@@ -47,7 +47,7 @@ export function createApp({ dataDir = process.env.YUNDAIZHANG_DATA_DIR || join(p
     else if (!error.status) { console.error(error); message = '操作失败，请检查数据后重试；原有数据已保留'; }
     res.status(status).json({ code: status, data: null, message });
   });
-  return { app, db, dataDir: actualDataDir, dbPath, close: () => db.close() };
+  return { app, db, dataDir: actualDataDir, dbPath, close: () => {backups.close();db.close();} };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

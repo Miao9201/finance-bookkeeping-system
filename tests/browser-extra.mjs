@@ -63,7 +63,7 @@ try {
     const expectedDebit = receipt.entries.reduce((sum, row) => sum + row.debit_cents, 0);
     assert.equal(await page.getByRole('row').filter({ hasText: receipt.summary }).locator('.money').first().innerText(), '¥' + yuan(expectedDebit));
     await nav('财务报表');
-    await page.getByRole('heading', { name: '资产负债基础表' }).waitFor();
+    await page.getByRole('heading', { name: '资产负债表', exact: true }).waitFor();
     assert.equal(await page.getByLabel('客户账套', { exact: true }).inputValue(), String(second.id));
     const financial = (await (await fetch(base + `/api/financial?account_id=${second.id}&month=${month}`)).json()).data;
     await page.locator('.report-stats .card').filter({ hasText: '资产合计' }).getByText('¥' + yuan(financial.balance_sheet.assets_cents), { exact: true }).waitFor();

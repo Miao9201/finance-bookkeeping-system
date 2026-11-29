@@ -1,4 +1,5 @@
 import { SME_SUBJECTS, SUBJECT_SOURCE } from './subjects.js';
+import {standardReports} from './standard-reports.js';
 
 const MAX = Number.MAX_SAFE_INTEGER;
 const statuses = ['草稿','待复核','已完成'];
@@ -178,10 +179,22 @@ function voucherById(db,value) {
   return {...row,entries:all(db,'SELECT * FROM voucher_entries WHERE voucher_id=? ORDER BY line_no',row.id)};
 }
 function invalidateCarryforward(db,accountId,month) {
+  invalidateLaterCarryforwards(db,accountId,month);
   const cf=get(db,"SELECT * FROM vouchers WHERE account_id=? AND month=? AND source='carryforward'",accountId,month);
   if(cf?.status==='已完成')fail('损益结转凭证已审核，请先反审核结转凭证再改动业务凭证');
   if(cf)run(db,'DELETE FROM vouchers WHERE id=?',cf.id);
   run(db,'UPDATE periods SET carryforward_done=0 WHERE account_id=? AND month=?',accountId,month);
+}
+function invalidateLaterCarryforwards(db,accountId,month) {
+  const later=all(db,'SELECT * FROM periods WHERE account_id=? AND month>? AND carryforward_done=1 ORDER BY month',accountId,month);
+  for(const p of later){
+    const v=get(db,"SELECT status FROM vouchers WHERE account_id=? AND month=? AND source='carryforward'",accountId,p.month);
+    if(p.closed||v?.status==='已完成')fail(`请先反结账并反审核 ${p.month} 的结转凭证，再修改前期`);
+  }
+  for(const p of later){
+    run(db,"DELETE FROM vouchers WHERE account_id=? AND month=? AND source='carryforward'",accountId,p.month);
+    run(db,'UPDATE periods SET carryforward_done=0 WHERE account_id=? AND month=?',accountId,p.month);
+  }
 }
 function saveVoucher(db,body,existingId=null,source='manual') {
   const old=existingId?voucherById(db,existingId):null;
@@ -224,6 +237,7 @@ function setAudit(db,value,audit) {
   period(db,voucher.account_id,voucher.month,true);
   if(audit)normalizeEntries(db,voucher.account_id,voucher.entries);
   return transaction(db,()=>{
+    invalidateLaterCarryforwards(db,voucher.account_id,voucher.month);
     if(voucher.source==='manual'&&((audit&&voucher.status!=='已完成')||(!audit&&voucher.status==='已完成')))invalidateCarryforward(db,voucher.account_id,voucher.month);
     run(db,'UPDATE vouchers SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',audit?'已完成':'待复核',voucher.id);
     assertBookPrecision(db,voucher.account_id,voucher.month);
@@ -302,7 +316,9 @@ function financial(db,accountId,month) {
   const revenue=sum(['5001','5051'].map(incomeValue)), cost=sum(['5401','5402'].map(incomeValue));
   const expenses=sum(['5403','5601','5602','5603','5711','5801'].map(incomeValue));
   const net=sum(entries.filter(x=>x.month===month).map(x=>x.credit_cents-x.debit_cents));
-  return {account_id:book.id,month,
+  const january=month.slice(0,4)+'-01';
+  const standard=standardReports({balances,yearOpening:book.start_month<=january?balanceRows(db,book.id,january):null,entries,month,startMonth:book.start_month});
+  return {account_id:book.id,month,standard,
     balance_sheet:{rows:[...roots.values()].filter(x=>x.type!=='损益'),assets_cents:assets,liabilities_cents:liabilities,equity_cents:equity,untransferred_profit_cents:untransferred,difference_cents:sum([assets,-liabilities,-equity])},
     income_statement:{rows:incomeRows,revenue_cents:revenue,cost_cents:cost,expenses_cents:expenses,net_profit_cents:net,ytd_net_profit_cents:sum(entries.map(x=>x.credit_cents-x.debit_cents))},
     note:`基础财务汇总，仅包含已审核凭证；成本类余额计入资产，损益未结转余额计入权益。利润表排除自动结转，年累计自${book.start_month.slice(0,4)===month.slice(0,4)?book.start_month:month.slice(0,4)+'-01'}起的系统凭证；不含建账前损益发生额。报表不替代正式财务报告或税务申报。`};
@@ -358,6 +374,7 @@ function unclosePeriod(db,accountId,month) {
   const latest=get(db,'SELECT month FROM periods WHERE account_id=? AND closed=1 ORDER BY month DESC LIMIT 1',book.id);
   if(latest?.month!==month)fail('只能从最近已结账期间开始反结账');
   return transaction(db,()=>{
+    invalidateLaterCarryforwards(db,book.id,month);
     run(db,'UPDATE periods SET closed=0,closed_at=NULL WHERE account_id=? AND month=?',book.id,month);
     run(db,'DELETE FROM period_balances WHERE account_id=? AND month=?',book.id,month);
     return period(db,book.id,month);
@@ -366,7 +383,8 @@ function unclosePeriod(db,accountId,month) {
 
 export function accountingState(db) {
   const entries=all(db,'SELECT * FROM voucher_entries ORDER BY voucher_id,line_no');
-  return {accounts:all(db,'SELECT * FROM accounts ORDER BY id'),subjects:all(db,'SELECT * FROM subjects ORDER BY account_id,code'),periods:all(db,'SELECT * FROM periods ORDER BY account_id,month'),openings:all(db,'SELECT * FROM openings ORDER BY account_id,subject_code'),vouchers:all(db,'SELECT * FROM vouchers ORDER BY date DESC,number DESC,id DESC').map(v=>({...v,entries:entries.filter(e=>e.voucher_id===v.id),debit_cents:sum(entries.filter(e=>e.voucher_id===v.id).map(e=>e.debit_cents)),credit_cents:sum(entries.filter(e=>e.voucher_id===v.id).map(e=>e.credit_cents))})),subject_source:SUBJECT_SOURCE};
+  const grouped=new Map();for(const e of entries){if(!grouped.has(e.voucher_id))grouped.set(e.voucher_id,[]);grouped.get(e.voucher_id).push(e);}
+  return {accounts:all(db,'SELECT * FROM accounts ORDER BY id'),subjects:all(db,'SELECT * FROM subjects ORDER BY account_id,code'),periods:all(db,'SELECT * FROM periods ORDER BY account_id,month'),openings:all(db,'SELECT * FROM openings ORDER BY account_id,subject_code'),vouchers:all(db,'SELECT * FROM vouchers ORDER BY date DESC,number DESC,id DESC').map(v=>{const rows=grouped.get(v.id)||[];return {...v,entries:rows,debit_cents:sum(rows.map(e=>e.debit_cents)),credit_cents:sum(rows.map(e=>e.credit_cents))};}),subject_source:SUBJECT_SOURCE};
 }
 
 export function registerAccounting(app,db) {
@@ -431,6 +449,14 @@ export function registerAccounting(app,db) {
     return get(db,'SELECT * FROM subjects WHERE id=?',old.id);
   });
   route('post','/vouchers',req=>saveVoucher(db,req.body));
+  route('post','/vouchers/batch-audit',req=>{
+    const book=account(db,req.body.account_id,true),month=monthValue(req.body.month),ids=req.body.ids;
+    if(!Array.isArray(ids)||!ids.length||ids.length>500||new Set(ids).size!==ids.length)fail('请选择1至500张不重复凭证');
+    const rows=ids.map(id=>voucherById(db,id));
+    if(rows.some(v=>v.account_id!==book.id||v.month!==month))fail('批量审核仅支持当前账套、当前月份');
+    for(const v of rows)if(v.status!=='已完成')setAudit(db,v.id,true);
+    return {audited:rows.filter(v=>v.status!=='已完成').length};
+  });
   route('put','/vouchers/:id',req=>saveVoucher(db,req.body,req.params.id));
   route('post','/vouchers/:id/audit',req=>setAudit(db,req.params.id,true));
   route('post','/vouchers/:id/unaudit',req=>setAudit(db,req.params.id,false));
